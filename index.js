@@ -8,6 +8,26 @@
     let chatEntriesPromise = null;
     const pendingLocalDeleteKeys = new Set();
 
+    // 只有"用户发言 + AI 首次回复"之后，新聊天才会真正写入文件。
+    const persistedChats = new Set();
+
+    function isKnownChat(key) {
+        return persistedChats.has(key) || (Array.isArray(chatEntriesCache)
+            && chatEntriesCache.some((e) => getChatEntryKey(e.characterAvatar, e.fileName) === key));
+    }
+
+    function shouldHoldBackSave(data) {
+        const chat = data?.chat;
+        if (!Array.isArray(chat) || !data.avatar_url || !data.file_name) return false;
+        if (isKnownChat(getChatEntryKey(data.avatar_url, data.file_name))) return false;
+        const meta = chat[0]?.chat_metadata ?? {};
+        if (meta.main_chat || meta.archive_carryover) return false; // 分支/续聊正常保存
+        const msgs = chat.slice(1);
+        const firstUser = msgs.findIndex((m) => m?.is_user);
+        if (firstUser < 0) return true;
+        return !msgs.slice(firstUser + 1).some((m) => !m?.is_user && !m?.is_system);
+    }
+
     function getChatEntryKey(avatar, fileName) {
         return JSON.stringify([String(avatar ?? ''), normalizeChatFile(fileName)]);
     }
@@ -751,7 +771,7 @@
                 <button data-action="floor-page" data-page="${root._floorPage + 1}" ${root._floorPage >= pageCount - 1 ? 'disabled' : ''}>下一页</button>
             </div>`;
         const favoriteCount = getStore().favorites.length;
-        const exportBar = '<div class="parallel-story-floor-actions"><button type="button" data-action="show-favorites">收藏夹 · ' + favoriteCount + '</button></div>';
+        const exportBar = '<div class="parallel-story-floor-actions"><button type="button" data-action="enter-chat" data-character-id="' + escapeHtml(entry.characterId) + '" data-file="' + escapeHtml(entry.fileName) + '">进入聊天</button><button type="button" data-action="show-favorites">收藏夹 · ' + favoriteCount + '</button></div>';
         list.innerHTML = heading + exportBar + (rows || '<div class="parallel-story-empty">没有找到匹配的楼层</div>') + pager;
         const search = list.querySelector('.parallel-story-floor-search');
         search?.addEventListener('input', () => {
@@ -832,64 +852,68 @@
         }
     }
 
+    async function openNativeChat(entry) {
+        const target = normalizeChatFile(entry.fileName);
+        const scope = getCurrentScope();
+        if (scope.characterAvatar === entry.characterAvatar
+            && normalizeChatFile(scope.chatFile) === target) return;
+        const { selectCharacterById, openCharacterChat } = await loadNativeApis();
+        if (scope.characterAvatar !== entry.characterAvatar) {
+            await selectCharacterById(Number(entry.characterId), { switchMenu: false });
+        }
+        await openCharacterChat(target);
+        const deadline = Date.now() + 10000;
+        while (Date.now() < deadline) {
+            const ctx = getContext();
+            if (normalizeChatFile(getCurrentChatFile(ctx)) === target && Array.isArray(ctx?.chat)) return;
+            await new Promise((resolve) => setTimeout(resolve, 30));
+        }
+        throw new Error('目标聊天没有成功打开，请重试。');
+    }
+
+    function enterChatButton(entry) {
+        return `<button class="parallel-story-svg-action" data-action="enter-chat"
+            data-character-id="${escapeHtml(entry.characterId)}" data-file="${escapeHtml(entry.fileName)}"
+            title="直接进入这个聊天" aria-label="进入聊天">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h12"/><path d="m13 7 5 5-5 5"/><path d="M19 4.5v15"/></svg>
+        </button>`;
+    }
+
     async function jumpToNativeFloor(entry, messageIndex) {
         const targetIndex = Number(messageIndex);
         if (!Number.isInteger(targetIndex) || targetIndex < 0) {
             throw new Error('目标楼层编号无效。');
         }
 
-        const targetChatFile = normalizeChatFile(entry.fileName);
-        const { selectCharacterById, openCharacterChat } = await loadNativeApis();
+        await openNativeChat(entry);
 
-        await selectCharacterById(Number(entry.characterId), { switchMenu: false });
-        await openCharacterChat(targetChatFile);
-
-        // openCharacterChat resolves after loading the chat data, but wait for
-        // the active context to reflect the requested file before running chat-jump.
-        const waitUntil = Date.now() + 10000;
-        let activeContext = getContext();
-        while (Date.now() < waitUntil) {
-            activeContext = getContext();
-            const activeFile = normalizeChatFile(getCurrentChatFile(activeContext));
-            if (activeFile === targetChatFile && Array.isArray(activeContext?.chat)) break;
-            await new Promise((resolve) => setTimeout(resolve, 50));
+        const ctx = getContext();
+        if (!Array.isArray(ctx?.chat) || targetIndex >= ctx.chat.length) {
+            throw new Error(`目标楼层不存在：当前聊天共 ${ctx?.chat?.length ?? 0} 楼。`);
         }
 
-        activeContext = getContext();
-        if (normalizeChatFile(getCurrentChatFile(activeContext)) !== targetChatFile) {
-            throw new Error('目标聊天没有成功打开，请重试。');
-        }
-        if (!Array.isArray(activeContext?.chat) || targetIndex >= activeContext.chat.length) {
-            throw new Error(`目标楼层不存在：当前聊天共 ${activeContext?.chat?.length ?? 0} 楼。`);
-        }
-
-        const slashCommands = await import('/scripts/slash-commands.js');
-        if (typeof slashCommands.executeSlashCommandsWithOptions !== 'function') {
-            throw new Error('当前酒馆没有提供原生楼层跳转命令接口（slash-commands.js）');
+        const selector = `#chat .mes[mesid="${targetIndex}"]`;
+        // 已经渲染出来的楼层直接滚动，不再调用原生命令。
+        if (!document.querySelector(selector)) {
+            const slashCommands = await import('/scripts/slash-commands.js');
+            if (typeof slashCommands.executeSlashCommandsWithOptions !== 'function') {
+                throw new Error('当前酒馆没有提供原生楼层跳转命令接口（slash-commands.js）');
+            }
+            await slashCommands.executeSlashCommandsWithOptions(`/chat-jump ${targetIndex}`);
         }
 
-        await slashCommands.executeSlashCommandsWithOptions(`/chat-jump ${targetIndex}`);
-
-        // The native command can finish without throwing even when it cannot
-        // find the message element. Verify the target is actually rendered.
-        const renderDeadline = Date.now() + 5000;
         let targetElement = null;
-        while (Date.now() < renderDeadline) {
-            targetElement = document.querySelector(`#chat .mes[mesid="${targetIndex}"]`);
-            if (targetElement) break;
-            await new Promise((resolve) => setTimeout(resolve, 50));
+        const renderDeadline = Date.now() + 5000;
+        while (Date.now() < renderDeadline && !(targetElement = document.querySelector(selector))) {
+            await new Promise((resolve) => setTimeout(resolve, 30));
         }
-
         const chatContainer = document.getElementById('chat');
         if (!targetElement || !chatContainer) {
             throw new Error('聊天已打开，但酒馆没有渲染目标楼层。请稍后重试。');
         }
-
-        const elementRect = targetElement.getBoundingClientRect();
-        const containerRect = chatContainer.getBoundingClientRect();
         chatContainer.scrollTo({
-            top: elementRect.top - containerRect.top + chatContainer.scrollTop,
-            behavior: 'smooth',
+            top: targetElement.getBoundingClientRect().top - chatContainer.getBoundingClientRect().top + chatContainer.scrollTop,
+            behavior: 'auto',
         });
     }
 
@@ -1044,6 +1068,7 @@
                                 <div class="parallel-story-native-meta">
                                     <small class="chat_messages_date select_chat_block_filename_item">${escapeHtml(childDateLabel)}</small>
                                     <small class="chat_messages_num select_chat_block_filename_item">(${Number(childEntry.messageCount || 0)})</small>
+                                    ${enterChatButton(childEntry)}
                                     <button class="parallel-story-svg-action" data-action="rename-chat" data-character-id="${escapeHtml(childEntry.characterId)}" data-avatar="${escapeHtml(childEntry.characterAvatar)}" data-file="${escapeHtml(childEntry.fileName)}" title="重命名子记录" aria-label="重命名">
                                         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5 5 15l10.9-10.9a2.1 2.1 0 0 1 3 3L8 18Z"/><path d="M4 19.5 8 18"/></svg>
                                     </button>
@@ -1116,6 +1141,7 @@
                             <div class="parallel-story-native-meta">
                                 <small class="chat_messages_date select_chat_block_filename_item">${escapeHtml(nativeDate)}</small>
                                 <small class="chat_messages_num select_chat_block_filename_item">(${Number(entry.messageCount || 0)})</small>
+                                ${enterChatButton(entry)}
                                 <button class="parallel-story-svg-action" data-action="rename-chat"
                                     data-character-id="${escapeHtml(entry.characterId)}" data-avatar="${escapeHtml(entry.characterAvatar)}"
                                     data-file="${escapeHtml(entry.fileName)}" title="重命名分支" aria-label="重命名">
@@ -1161,7 +1187,8 @@
                         <div class="parallel-story-native-meta">
                             <small class="chat_messages_date select_chat_block_filename_item">${escapeHtml(nativeDate)}</small>
                             <small class="chat_messages_num select_chat_block_filename_item">(${Number(entry.messageCount || 0)})</small>
-                            <button class="parallel-story-svg-action" data-action="rename-chat"
+                            ${enterChatButton(entry)}
+                                <button class="parallel-story-svg-action" data-action="rename-chat"
                                 data-character-id="${escapeHtml(entry.characterId)}" data-avatar="${escapeHtml(entry.characterAvatar)}"
                                 data-file="${escapeHtml(entry.fileName)}" title="重命名聊天记录" aria-label="重命名">
                                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5 5 15l10.9-10.9a2.1 2.1 0 0 1 3 3L8 18Z"/><path d="M4 19.5 8 18"/></svg>
@@ -1416,6 +1443,19 @@
             return;
         }
 
+        if (action === 'enter-chat') {
+            const root = document.getElementById(ROOT_ID);
+            const entry = (root?._entries || []).find((item) =>
+                item.characterId === button.dataset.characterId
+                && item.fileName === normalizeChatFile(button.dataset.file)
+            );
+            if (!entry) { showNotice('找不到这份聊天记录。', 'warning'); return; }
+            closeManager();
+            try { await openNativeChat(entry); }
+            catch (error) { console.error('[平行叙事] 进入聊天失败：', error); showNotice(error?.message || '无法打开聊天。', 'error'); }
+            return;
+        }
+
         if (action === 'open-chat') {
             const root = document.getElementById(ROOT_ID);
             const entry = (root?._entries || []).find((item) =>
@@ -1454,8 +1494,8 @@
                 return;
             }
             try {
-                await jumpToNativeFloor(entry, messageIndex);
                 closeManager();
+                await jumpToNativeFloor(entry, messageIndex);
             } catch (error) {
                 console.error('[平行叙事] 返回分叉楼层失败：', error);
                 showNotice(error?.message || '无法返回分叉楼层。', 'error');
@@ -1469,8 +1509,8 @@
             const messageIndex = Number(button.dataset.index);
             if (!entry || !Number.isInteger(messageIndex) || messageIndex < 0) return;
             try {
-                await jumpToNativeFloor(entry, messageIndex);
                 closeManager();
+                await jumpToNativeFloor(entry, messageIndex);
             } catch (error) {
                 console.error('[平行叙事] 跳转楼层失败：', error);
                 showNotice(error?.message || '无法跳转到指定楼层。', 'error');
@@ -1665,7 +1705,24 @@
                 const requestUrl = String(
                     typeof request === 'string' ? request : (request?.url ?? request ?? '')
                 );
+                let saveData = null;
+                if (requestUrl.includes('/api/chats/save')) {
+                    try { saveData = JSON.parse(args[1]?.body ?? 'null'); } catch { /* 非 JSON 请求直接放行 */ }
+                    if (saveData && shouldHoldBackSave(saveData)) {
+                        return new Response(JSON.stringify({ ok: true }), {
+                            status: 200, headers: { 'Content-Type': 'application/json' },
+                        });
+                    }
+                }
                 const response = await originalFetch.apply(this, args);
+                if (response.ok && saveData?.avatar_url && saveData?.file_name) {
+                    const savedKey = getChatEntryKey(saveData.avatar_url, saveData.file_name);
+                    if (!isKnownChat(savedKey)) {
+                        persistedChats.add(savedKey);
+                        invalidateChatEntriesCache();
+                        getCachedChatEntries().catch(() => {});
+                    }
+                }
                 if (response.ok && requestUrl.includes('/api/chats/delete')) {
                     let requestData = null;
                     try {
