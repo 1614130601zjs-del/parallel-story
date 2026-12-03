@@ -8,6 +8,26 @@
     let chatEntriesPromise = null;
     const pendingLocalDeleteKeys = new Set();
 
+    // 只有"用户发言 + AI 首次回复"之后，新聊天才会真正写入文件。
+    const persistedChats = new Set();
+
+    function isKnownChat(key) {
+        return persistedChats.has(key) || (Array.isArray(chatEntriesCache)
+            && chatEntriesCache.some((e) => getChatEntryKey(e.characterAvatar, e.fileName) === key));
+    }
+
+    function shouldHoldBackSave(data) {
+        const chat = data?.chat;
+        if (!Array.isArray(chat) || !data.avatar_url || !data.file_name) return false;
+        if (isKnownChat(getChatEntryKey(data.avatar_url, data.file_name))) return false;
+        const meta = chat[0]?.chat_metadata ?? {};
+        if (meta.main_chat || meta.archive_carryover) return false; // 分支/续聊正常保存
+        const msgs = chat.slice(1);
+        const firstUser = msgs.findIndex((m) => m?.is_user);
+        if (firstUser < 0) return true;
+        return !msgs.slice(firstUser + 1).some((m) => !m?.is_user && !m?.is_system);
+    }
+
     function getChatEntryKey(avatar, fileName) {
         return JSON.stringify([String(avatar ?? ''), normalizeChatFile(fileName)]);
     }
@@ -56,9 +76,10 @@
 
     function getStore() {
         window.extension_settings ??= {};
-        window.extension_settings[EXTENSION_KEY] ??= { branches: [] };
+        window.extension_settings[EXTENSION_KEY] ??= { branches: [], favorites: [] };
         const store = window.extension_settings[EXTENSION_KEY];
         if (!Array.isArray(store.branches)) store.branches = [];
+        if (!Array.isArray(store.favorites)) store.favorites = [];
         return store;
     }
 
@@ -66,6 +87,37 @@
         window.saveSettingsDebounced?.();
     }
 
+
+    function getFloorSwipeList(message) {
+        const swipes = Array.isArray(message && message.swipes) && message.swipes.length ? message.swipes : [message && message.mes || ''];
+        const current = Number.isInteger(Number(message && message.swipe_id)) ? Number(message.swipe_id) : 0;
+        return { swipes, current: Math.min(Math.max(0, current), swipes.length - 1) };
+    }
+    function getFloorFavoriteKey(entry, floorIndex, swipeIndex) {
+        return [entry.characterAvatar, normalizeChatFile(entry.fileName), floorIndex, swipeIndex].join('::');
+    }
+    function isFloorFavorite(entry, floorIndex, swipeIndex) {
+        const key = getFloorFavoriteKey(entry, floorIndex, swipeIndex);
+        return getStore().favorites.some((item) => item.key === key);
+    }
+    function toggleFloorFavorite(root, floorIndex, swipeIndex) {
+        const entry = root && root._floorEntry, message = root && root._floorData && root._floorData[floorIndex];
+        if (!entry || !message) return;
+        const store = getStore(), key = getFloorFavoriteKey(entry, floorIndex, swipeIndex);
+        const existing = store.favorites.findIndex((item) => item.key === key);
+        if (existing >= 0) {
+            store.favorites.splice(existing, 1);
+            showNotice('已取消收藏这条备用回复。', 'info');
+        } else {
+            const swipes = getFloorSwipeList(message).swipes;
+            store.favorites.push({ id: makeId(), key, characterName: entry.characterName, characterAvatar: entry.characterAvatar,
+                characterId: entry.characterId, fileName: normalizeChatFile(entry.fileName), floorIndex, swipeIndex,
+                swipeCount: swipes.length, isUser: Boolean(message.is_user), author: message.name || (message.is_user ? '用户' : entry.characterName),
+                mes: String(swipes[swipeIndex] == null ? message.mes || '' : swipes[swipeIndex]), createdAt: Date.now() });
+            showNotice('已收藏这条备用回复。', 'success');
+        }
+        saveStore(); renderFloorPage(root);
+    }
     function escapeHtml(value) {
         return String(value ?? '').replace(/[&<>"']/g, (char) => ({
             '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
@@ -74,6 +126,12 @@
 
     function stripAuxiliaryFloorContent(value) {
         return String(value ?? '')
+            // Remove preset status blocks and timestamps that are metadata, not story prose.
+            .replace(/<(status(?:[-_][\w-]+)?)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
+            .replace(/<bbs[-_]start\b[^>]*>[\s\S]*?<\/bbs[-_]start\s*>/gi, '')
+            .replace(/<bbs[-_]end\b[^>]*>[\s\S]*?<\/bbs[-_]end\s*>/gi, '')
+            // Audio/voice direction tags are production cues, not story prose.
+            .replace(/<(ambience|ambient|bgm|music|sound|sfx|audio|voice|voiceover|narration)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
             // Prompt notes, progress counters, and other HTML comments.
             .replace(/<!--[\s\S]*?-->/g, '')
             // Non-story padding used to prevent premature response truncation.
@@ -81,6 +139,7 @@
             // Image-planning instructions and generated image metadata.
             .replace(/<imgthink\b[^>]*>[\s\S]*?<\/imgthink\s*>/gi, '')
             .replace(/<img-title\b[^>]*>[\s\S]*?<\/img-title\s*>/gi, '')
+            .replace(/title###[\s\S]*?###/gi, '')
             .replace(/image###[\s\S]*?###/gi, '')
             // Variable patches and suggested action menus are not story text.
             .replace(/<UpdateVariable\b[^>]*>[\s\S]*?<\/UpdateVariable\s*>/gi, '')
@@ -95,27 +154,25 @@
 
     function extractFloorContent(value) {
         const raw = String(value ?? '');
-        let content = raw;
-
-        // Explicit content blocks take priority over other preset-specific wrappers.
         const contentMatch = raw.match(/<content\b[^>]*>([\s\S]*?)<\/content\s*>/i);
+
+        // When a content block exists, only its inner text is eligible for preview.
+        // Everything before/after it (status bars, footer metadata, etc.) is ignored.
         if (contentMatch) {
-            content = contentMatch[1];
-        } else {
-            // Some presets wrap internal reasoning in <draft> and use --> as
-            // the boundary before the actual user-facing response.
-            const draftStart = raw.search(/<draft\b[^>]*>/i);
-            if (draftStart >= 0) {
-                const separator = raw.indexOf('-->', draftStart);
-                if (separator >= 0) {
-                    content = raw.slice(separator + 3).replace(/<\/draft\s*>/gi, '');
-                } else {
-                    // Never expose an unfinished draft/COT block as the floor preview.
-                    content = raw.slice(0, draftStart);
-                }
-            }
+            return stripAuxiliaryFloorContent(contentMatch[1]);
         }
 
+        // Compatibility for older messages that do not use an explicit content block.
+        let content = raw;
+        const draftStart = raw.search(/<draft\b[^>]*>/i);
+        if (draftStart >= 0) {
+            const separator = raw.indexOf('-->', draftStart);
+            if (separator >= 0) {
+                content = raw.slice(separator + 3).replace(/<\/draft\s*>/gi, '');
+            } else {
+                content = raw.slice(0, draftStart);
+            }
+        }
         return stripAuxiliaryFloorContent(content);
     }
 
@@ -695,17 +752,17 @@
         const rows = page.map((message) => {
             const index = all.indexOf(message);
             const who = message?.is_system ? '系统' : message?.is_user ? '用户' : (message?.name || entry.characterName || '角色');
-            const content = extractFloorContent(message?.mes).replace(/\s+/g, ' ').trim();
+            const swipeData = getFloorSwipeList(message);
+            const selectedSwipe = root._floorSwipeSelections?.[index] ?? swipeData.current;
+            const content = extractFloorContent(swipeData.swipes[selectedSwipe] ?? message?.mes).replace(/\s+/g, ' ').trim();
             const preview = content ? (content.length > 180 ? content.slice(0, 180) + '…' : content) : (message?.is_system ? '系统消息' : '（此楼没有可预览的文字）');
-            return `
-                <button class="parallel-story-floor-row" data-action="jump-floor" data-index="${index}">
-                    <span class="parallel-story-floor-number">${index + 1}</span>
-                    <span class="parallel-story-floor-content">
-                        <span class="parallel-story-floor-author">${escapeHtml(who)}</span>
-                        <span class="parallel-story-floor-preview">${escapeHtml(preview)}</span>
-                    </span>
-                    <span class="parallel-story-floor-arrow">›</span>
-                </button>`;
+            const favorite = isFloorFavorite(entry, index, selectedSwipe);
+            const picker = swipeData.swipes.length > 1 ? '<select class="parallel-story-floor-swipe" data-floor-swipe="' + index + '" aria-label="选择备用回复">' + swipeData.swipes.map((_, swipeIndex) => '<option value="' + swipeIndex + '"' + (swipeIndex === selectedSwipe ? ' selected' : '') + '>备用 ' + (swipeIndex + 1) + '</option>').join('') + '</select>' : '';
+            return '<div class="parallel-story-floor-row"><button class="parallel-story-floor-main" data-action="jump-floor" data-index="' + index + '">' +
+                '<span class="parallel-story-floor-number">' + (index + 1) + '</span><span class="parallel-story-floor-content"><span class="parallel-story-floor-author">' + escapeHtml(who) + '</span>' +
+                '<span class="parallel-story-floor-preview">' + escapeHtml(preview) + '</span></span></button><div class="parallel-story-floor-tools">' + picker +
+                '<button type="button" class="parallel-story-floor-tool' + (favorite ? ' is-favorite' : '') + '" data-action="favorite-floor" data-index="' + index + '" data-swipe="' + selectedSwipe + '" title="' + (favorite ? '取消收藏' : '收藏这条备用回复') + '">' + (favorite ? '★' : '☆') + '</button>' +
+                '</div></div>';
         }).join('');
         const pager = `
             <div class="parallel-story-floor-pager">
@@ -713,7 +770,9 @@
                 <span>第 ${root._floorPage + 1} / ${pageCount} 页</span>
                 <button data-action="floor-page" data-page="${root._floorPage + 1}" ${root._floorPage >= pageCount - 1 ? 'disabled' : ''}>下一页</button>
             </div>`;
-        list.innerHTML = heading + (rows || '<div class="parallel-story-empty">没有找到匹配的楼层</div>') + pager;
+        const favoriteCount = getStore().favorites.length;
+        const exportBar = '<div class="parallel-story-floor-actions"><button type="button" data-action="enter-chat" data-character-id="' + escapeHtml(entry.characterId) + '" data-file="' + escapeHtml(entry.fileName) + '">进入聊天</button><button type="button" data-action="show-favorites">收藏夹 · ' + favoriteCount + '</button></div>';
+        list.innerHTML = heading + exportBar + (rows || '<div class="parallel-story-empty">没有找到匹配的楼层</div>') + pager;
         const search = list.querySelector('.parallel-story-floor-search');
         search?.addEventListener('input', () => {
             root._floorQuery = search.value;
@@ -726,6 +785,35 @@
         });
     }
 
+    function showFavoritesPage(root, characterAvatar = null) {
+        const list = root.querySelector('.parallel-story-list'); if (!list) return;
+        const favorites = [...getStore().favorites].sort((a, b) => b.createdAt - a.createdAt);
+        if (!characterAvatar) {
+            const groups = new Map();
+            favorites.forEach((item) => {
+                const key = String(item.characterAvatar || item.characterName || 'unknown');
+                if (!groups.has(key)) groups.set(key, { avatar: item.characterAvatar || '', name: item.characterName || '未知角色', items: [] });
+                groups.get(key).items.push(item);
+            });
+            const cards = [...groups.values()].map((group) =>
+                '<button class="parallel-story-favorite-character" data-action="favorite-character" data-avatar="' + escapeHtml(group.avatar) + '">' +
+                '<img src="/characters/' + encodeURIComponent(group.avatar) + '" alt="">' +
+                '<span><strong>' + escapeHtml(group.name) + '</strong><small>' + group.items.length + ' 条收藏</small></span><b>›</b></button>'
+            ).join('');
+            list.innerHTML = '<div class="parallel-story-floor-heading"><button class="parallel-story-back" data-action="back-favorites-floor">‹ 返回楼层</button><div class="parallel-story-selected-character">收藏夹 · ' + favorites.length + ' 条</div></div>' +
+                (cards ? '<div class="parallel-story-favorite-character-list">' + cards + '</div>' : '<div class="parallel-story-empty">还没有收藏的楼层回复</div>');
+            return;
+        }
+        const selected = favorites.filter((item) => String(item.characterAvatar || '') === String(characterAvatar));
+        const name = selected[0]?.characterName || '角色收藏';
+        const rows = selected.map((item) =>
+            '<article class="parallel-story-favorite-row"><div class="parallel-story-favorite-meta">' + escapeHtml(item.fileName) + ' · 第 ' + (item.floorIndex + 1) + ' 楼 · Swipe ' + (item.swipeIndex + 1) + '</div>' +
+            '<div class="parallel-story-favorite-preview">' + escapeHtml(extractFloorContent(item.mes).replace(/\s+/g, ' ').slice(0, 180)) + '</div>' +
+            '<div class="parallel-story-favorite-actions"><button data-action="remove-favorite" data-id="' + escapeHtml(item.id) + '">取消收藏</button></div></article>'
+        ).join('');
+        list.innerHTML = '<div class="parallel-story-floor-heading"><button class="parallel-story-back" data-action="back-favorites">‹ 返回收藏夹</button><div class="parallel-story-selected-character">' + escapeHtml(name) + ' · ' + selected.length + ' 条收藏</div></div>' +
+            (rows || '<div class="parallel-story-empty">这个角色还没有收藏</div>');
+    }
     async function showFloorPicker(root, entry) {
         const list = root.querySelector('.parallel-story-list');
         const count = root.querySelector('.parallel-story-count');
@@ -752,6 +840,7 @@
             const floorMessages = messages.slice(1);
             root._floorEntry = entry;
             root._floorData = floorMessages;
+            root._floorSwipeSelections = {};
             root._floorQuery = '';
             root._floorPage = Math.max(0, Math.ceil(floorMessages.length / 40) - 1);
             if (count) count.textContent = `${floorMessages.length} 楼`;
@@ -763,64 +852,68 @@
         }
     }
 
+    async function openNativeChat(entry) {
+        const target = normalizeChatFile(entry.fileName);
+        const scope = getCurrentScope();
+        if (scope.characterAvatar === entry.characterAvatar
+            && normalizeChatFile(scope.chatFile) === target) return;
+        const { selectCharacterById, openCharacterChat } = await loadNativeApis();
+        if (scope.characterAvatar !== entry.characterAvatar) {
+            await selectCharacterById(Number(entry.characterId), { switchMenu: false });
+        }
+        await openCharacterChat(target);
+        const deadline = Date.now() + 10000;
+        while (Date.now() < deadline) {
+            const ctx = getContext();
+            if (normalizeChatFile(getCurrentChatFile(ctx)) === target && Array.isArray(ctx?.chat)) return;
+            await new Promise((resolve) => setTimeout(resolve, 30));
+        }
+        throw new Error('目标聊天没有成功打开，请重试。');
+    }
+
+    function enterChatButton(entry) {
+        return `<button class="parallel-story-svg-action" data-action="enter-chat"
+            data-character-id="${escapeHtml(entry.characterId)}" data-file="${escapeHtml(entry.fileName)}"
+            title="直接进入这个聊天" aria-label="进入聊天">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h12"/><path d="m13 7 5 5-5 5"/><path d="M19 4.5v15"/></svg>
+        </button>`;
+    }
+
     async function jumpToNativeFloor(entry, messageIndex) {
         const targetIndex = Number(messageIndex);
         if (!Number.isInteger(targetIndex) || targetIndex < 0) {
             throw new Error('目标楼层编号无效。');
         }
 
-        const targetChatFile = normalizeChatFile(entry.fileName);
-        const { selectCharacterById, openCharacterChat } = await loadNativeApis();
+        await openNativeChat(entry);
 
-        await selectCharacterById(Number(entry.characterId), { switchMenu: false });
-        await openCharacterChat(targetChatFile);
-
-        // openCharacterChat resolves after loading the chat data, but wait for
-        // the active context to reflect the requested file before running chat-jump.
-        const waitUntil = Date.now() + 10000;
-        let activeContext = getContext();
-        while (Date.now() < waitUntil) {
-            activeContext = getContext();
-            const activeFile = normalizeChatFile(getCurrentChatFile(activeContext));
-            if (activeFile === targetChatFile && Array.isArray(activeContext?.chat)) break;
-            await new Promise((resolve) => setTimeout(resolve, 50));
+        const ctx = getContext();
+        if (!Array.isArray(ctx?.chat) || targetIndex >= ctx.chat.length) {
+            throw new Error(`目标楼层不存在：当前聊天共 ${ctx?.chat?.length ?? 0} 楼。`);
         }
 
-        activeContext = getContext();
-        if (normalizeChatFile(getCurrentChatFile(activeContext)) !== targetChatFile) {
-            throw new Error('目标聊天没有成功打开，请重试。');
-        }
-        if (!Array.isArray(activeContext?.chat) || targetIndex >= activeContext.chat.length) {
-            throw new Error(`目标楼层不存在：当前聊天共 ${activeContext?.chat?.length ?? 0} 楼。`);
-        }
-
-        const slashCommands = await import('/scripts/slash-commands.js');
-        if (typeof slashCommands.executeSlashCommandsWithOptions !== 'function') {
-            throw new Error('当前酒馆没有提供原生楼层跳转命令接口（slash-commands.js）');
+        const selector = `#chat .mes[mesid="${targetIndex}"]`;
+        // 已经渲染出来的楼层直接滚动，不再调用原生命令。
+        if (!document.querySelector(selector)) {
+            const slashCommands = await import('/scripts/slash-commands.js');
+            if (typeof slashCommands.executeSlashCommandsWithOptions !== 'function') {
+                throw new Error('当前酒馆没有提供原生楼层跳转命令接口（slash-commands.js）');
+            }
+            await slashCommands.executeSlashCommandsWithOptions(`/chat-jump ${targetIndex}`);
         }
 
-        await slashCommands.executeSlashCommandsWithOptions(`/chat-jump ${targetIndex}`);
-
-        // The native command can finish without throwing even when it cannot
-        // find the message element. Verify the target is actually rendered.
-        const renderDeadline = Date.now() + 5000;
         let targetElement = null;
-        while (Date.now() < renderDeadline) {
-            targetElement = document.querySelector(`#chat .mes[mesid="${targetIndex}"]`);
-            if (targetElement) break;
-            await new Promise((resolve) => setTimeout(resolve, 50));
+        const renderDeadline = Date.now() + 5000;
+        while (Date.now() < renderDeadline && !(targetElement = document.querySelector(selector))) {
+            await new Promise((resolve) => setTimeout(resolve, 30));
         }
-
         const chatContainer = document.getElementById('chat');
         if (!targetElement || !chatContainer) {
             throw new Error('聊天已打开，但酒馆没有渲染目标楼层。请稍后重试。');
         }
-
-        const elementRect = targetElement.getBoundingClientRect();
-        const containerRect = chatContainer.getBoundingClientRect();
         chatContainer.scrollTo({
-            top: elementRect.top - containerRect.top + chatContainer.scrollTop,
-            behavior: 'smooth',
+            top: targetElement.getBoundingClientRect().top - chatContainer.getBoundingClientRect().top + chatContainer.scrollTop,
+            behavior: 'auto',
         });
     }
 
@@ -975,6 +1068,7 @@
                                 <div class="parallel-story-native-meta">
                                     <small class="chat_messages_date select_chat_block_filename_item">${escapeHtml(childDateLabel)}</small>
                                     <small class="chat_messages_num select_chat_block_filename_item">(${Number(childEntry.messageCount || 0)})</small>
+                                    ${enterChatButton(childEntry)}
                                     <button class="parallel-story-svg-action" data-action="rename-chat" data-character-id="${escapeHtml(childEntry.characterId)}" data-avatar="${escapeHtml(childEntry.characterAvatar)}" data-file="${escapeHtml(childEntry.fileName)}" title="重命名子记录" aria-label="重命名">
                                         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5 5 15l10.9-10.9a2.1 2.1 0 0 1 3 3L8 18Z"/><path d="M4 19.5 8 18"/></svg>
                                     </button>
@@ -1047,6 +1141,7 @@
                             <div class="parallel-story-native-meta">
                                 <small class="chat_messages_date select_chat_block_filename_item">${escapeHtml(nativeDate)}</small>
                                 <small class="chat_messages_num select_chat_block_filename_item">(${Number(entry.messageCount || 0)})</small>
+                                ${enterChatButton(entry)}
                                 <button class="parallel-story-svg-action" data-action="rename-chat"
                                     data-character-id="${escapeHtml(entry.characterId)}" data-avatar="${escapeHtml(entry.characterAvatar)}"
                                     data-file="${escapeHtml(entry.fileName)}" title="重命名分支" aria-label="重命名">
@@ -1092,7 +1187,8 @@
                         <div class="parallel-story-native-meta">
                             <small class="chat_messages_date select_chat_block_filename_item">${escapeHtml(nativeDate)}</small>
                             <small class="chat_messages_num select_chat_block_filename_item">(${Number(entry.messageCount || 0)})</small>
-                            <button class="parallel-story-svg-action" data-action="rename-chat"
+                            ${enterChatButton(entry)}
+                                <button class="parallel-story-svg-action" data-action="rename-chat"
                                 data-character-id="${escapeHtml(entry.characterId)}" data-avatar="${escapeHtml(entry.characterAvatar)}"
                                 data-file="${escapeHtml(entry.fileName)}" title="重命名聊天记录" aria-label="重命名">
                                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5 5 15l10.9-10.9a2.1 2.1 0 0 1 3 3L8 18Z"/><path d="M4 19.5 8 18"/></svg>
@@ -1143,11 +1239,18 @@
                         <div class="parallel-story-title">档案</div>
                         <div class="parallel-story-subtitle">选择角色卡，管理对应聊天记录</div>
                     </div>
-                    <button class="parallel-story-icon-button" data-action="close" aria-label="关闭">×</button>
+                    <div class="parallel-story-header-actions"><button class="parallel-story-icon-button" data-action="show-favorites" aria-label="收藏夹" title="收藏夹">★</button><button class="parallel-story-icon-button" data-action="close" aria-label="关闭">×</button></div>
                 </header>
                 <div class="parallel-story-list"><div class="parallel-story-empty">正在读取酒馆角色卡</div></div>
                 <footer class="parallel-story-footer">聊天正文仍由酒馆原生管理。主线与分支分别管理；当前打开的聊天不能删除。</footer>
             </section>`;
+        root.addEventListener('change', (event) => {
+            const select = event.target.closest('.parallel-story-floor-swipe');
+            if (!select) return;
+            root._floorSwipeSelections ??= {};
+            root._floorSwipeSelections[Number(select.dataset.floorSwipe)] = Number(select.value);
+            renderFloorPage(root);
+        });
         root.addEventListener('click', (event) => {
             if (event.target === root) return closeManager();
             const button = event.target.closest('[data-action]');
@@ -1259,6 +1362,12 @@
             ) : null);
 
         if (action === 'close') return closeManager();
+        if (action === 'favorite-floor') { toggleFloorFavorite(document.getElementById(ROOT_ID), Number(button.dataset.index), Number(button.dataset.swipe)); return; }
+        if (action === 'show-favorites') { const root = document.getElementById(ROOT_ID); if (root) { root.dataset.favoritesReturn = root._floorEntry ? 'floor' : 'home'; delete root.dataset.favoriteCharacterAvatar; showFavoritesPage(root); } return; }
+        if (action === 'favorite-character') { const root = document.getElementById(ROOT_ID); if (root) { root.dataset.favoriteCharacterAvatar = button.dataset.avatar || ''; showFavoritesPage(root, root.dataset.favoriteCharacterAvatar); } return; }
+        if (action === 'back-favorites') { const root = document.getElementById(ROOT_ID); if (root) { delete root.dataset.favoriteCharacterAvatar; showFavoritesPage(root); } return; }
+        if (action === 'back-favorites-floor') { const root = document.getElementById(ROOT_ID); if (root) { if (root.dataset.favoritesReturn === 'floor' && root._floorEntry) renderFloorPage(root); else { delete root.dataset.selectedCharacterId; renderCharacterCards(root, root._entries || []); } } return; }
+        if (action === 'remove-favorite') { const store = getStore(); store.favorites = store.favorites.filter((item) => item.id !== id); saveStore(); const root = document.getElementById(ROOT_ID); if (root) showFavoritesPage(root, root.dataset.favoriteCharacterAvatar || null); return; }
         if (action === 'create') return createCurrentBranch();
 
         if (action === 'import-chat') {
@@ -1334,6 +1443,19 @@
             return;
         }
 
+        if (action === 'enter-chat') {
+            const root = document.getElementById(ROOT_ID);
+            const entry = (root?._entries || []).find((item) =>
+                item.characterId === button.dataset.characterId
+                && item.fileName === normalizeChatFile(button.dataset.file)
+            );
+            if (!entry) { showNotice('找不到这份聊天记录。', 'warning'); return; }
+            closeManager();
+            try { await openNativeChat(entry); }
+            catch (error) { console.error('[平行叙事] 进入聊天失败：', error); showNotice(error?.message || '无法打开聊天。', 'error'); }
+            return;
+        }
+
         if (action === 'open-chat') {
             const root = document.getElementById(ROOT_ID);
             const entry = (root?._entries || []).find((item) =>
@@ -1372,8 +1494,8 @@
                 return;
             }
             try {
-                await jumpToNativeFloor(entry, messageIndex);
                 closeManager();
+                await jumpToNativeFloor(entry, messageIndex);
             } catch (error) {
                 console.error('[平行叙事] 返回分叉楼层失败：', error);
                 showNotice(error?.message || '无法返回分叉楼层。', 'error');
@@ -1387,8 +1509,8 @@
             const messageIndex = Number(button.dataset.index);
             if (!entry || !Number.isInteger(messageIndex) || messageIndex < 0) return;
             try {
-                await jumpToNativeFloor(entry, messageIndex);
                 closeManager();
+                await jumpToNativeFloor(entry, messageIndex);
             } catch (error) {
                 console.error('[平行叙事] 跳转楼层失败：', error);
                 showNotice(error?.message || '无法跳转到指定楼层。', 'error');
@@ -1471,23 +1593,73 @@
         const messages = chatRoot.querySelectorAll('.mes[mesid]:not([is_system="true"])');
         for (const message of messages) {
             const toolbar = message.querySelector('.mes_buttons');
-            if (!toolbar || toolbar.querySelector('.parallel-story-floor-branch')) continue;
+            if (!toolbar || toolbar.querySelector('.parallel-story-floor-branch-wrap')) continue;
+            const index = Number(message.getAttribute('mesid'));
+            const wrap = document.createElement('div');
+            wrap.className = 'parallel-story-floor-branch-wrap';
             const button = document.createElement('div');
             button.className = 'mes_button parallel-story-floor-branch fa-solid fa-code-branch';
-            button.title = '从这一楼创建剧情分支';
+            button.title = '楼层操作：创建分支或收藏';
             button.setAttribute('role', 'button');
             button.setAttribute('tabindex', '0');
-            button.setAttribute('aria-label', '从这一楼创建剧情分支');
-            const activate = (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                createBranchFromMessage(Number(message.getAttribute('mesid')));
+            button.setAttribute('aria-label', '楼层操作菜单');
+            const menu = document.createElement('div');
+            menu.className = 'parallel-story-message-action-menu';
+            menu.innerHTML = '<button type="button" data-floor-menu-action="branch">创建分支</button><button type="button" data-floor-menu-action="favorite">收藏这一楼</button>';
+            let outsidePointerHandler = null;
+            const closeMenu = () => {
+                menu.classList.remove('is-open');
+                menu.remove();
+                if (outsidePointerHandler) {
+                    document.removeEventListener('pointerdown', outsidePointerHandler, true);
+                    outsidePointerHandler = null;
+                }
             };
-            button.addEventListener('click', activate);
-            button.addEventListener('keydown', (event) => {
-                if (event.key === 'Enter' || event.key === ' ') activate(event);
+            const toggleMenu = (event) => {
+                event.preventDefault(); event.stopPropagation();
+                document.querySelectorAll('.parallel-story-message-action-menu.is-open').forEach((item) => {
+                    item.classList.remove('is-open');
+                    item.remove();
+                });
+                if (menu.classList.contains('is-open')) {
+                    closeMenu();
+                    return;
+                }
+                document.body.append(menu);
+                const rect = button.getBoundingClientRect();
+                menu.style.position = 'fixed';
+                menu.style.zIndex = '2147483647';
+                menu.style.left = Math.max(8, Math.min(rect.right - 140, window.innerWidth - 148)) + 'px';
+                menu.style.top = Math.min(rect.bottom + 5, window.innerHeight - 120) + 'px';
+                menu.classList.add('is-open');
+                outsidePointerHandler = (pointerEvent) => {
+                    if (!menu.contains(pointerEvent.target) && !button.contains(pointerEvent.target)) closeMenu();
+                };
+                document.addEventListener('pointerdown', outsidePointerHandler, true);
+            };
+            button.addEventListener('click', toggleMenu);
+            button.addEventListener('keydown', (event) => { if (event.key === 'Enter' || event.key === ' ') toggleMenu(event); });
+            menu.addEventListener('click', (event) => {
+                const actionButton = event.target.closest('[data-floor-menu-action]');
+                if (!actionButton) return;
+                event.preventDefault(); event.stopPropagation();
+                const action = actionButton.dataset.floorMenuAction;
+                closeMenu();
+                if (action === 'branch') { createBranchFromMessage(index); return; }
+                const context = getContext();
+                const messageData = context?.chat?.[index];
+                if (!messageData) return showNotice('找不到这一楼的消息。', 'warning');
+                const scope = getCurrentScope(context);
+                const entry = { characterName: scope.characterName, characterAvatar: scope.characterAvatar, characterId: scope.characterId, fileName: scope.chatFile };
+                const swipe = getFloorSwipeList(messageData).current;
+                if (action === 'favorite') {
+                    const pseudoRoot = { _floorEntry: entry, _floorData: context.chat, querySelector: () => null };
+                    toggleFloorFavorite(pseudoRoot, index, swipe);
+                    return;
+                }
             });
-            toolbar.append(button);
+            wrap.append(button);
+            toolbar.append(wrap);
         }
         return true;
     }
@@ -1533,7 +1705,24 @@
                 const requestUrl = String(
                     typeof request === 'string' ? request : (request?.url ?? request ?? '')
                 );
+                let saveData = null;
+                if (requestUrl.includes('/api/chats/save')) {
+                    try { saveData = JSON.parse(args[1]?.body ?? 'null'); } catch { /* 非 JSON 请求直接放行 */ }
+                    if (saveData && shouldHoldBackSave(saveData)) {
+                        return new Response(JSON.stringify({ ok: true }), {
+                            status: 200, headers: { 'Content-Type': 'application/json' },
+                        });
+                    }
+                }
                 const response = await originalFetch.apply(this, args);
+                if (response.ok && saveData?.avatar_url && saveData?.file_name) {
+                    const savedKey = getChatEntryKey(saveData.avatar_url, saveData.file_name);
+                    if (!isKnownChat(savedKey)) {
+                        persistedChats.add(savedKey);
+                        invalidateChatEntriesCache();
+                        getCachedChatEntries().catch(() => {});
+                    }
+                }
                 if (response.ok && requestUrl.includes('/api/chats/delete')) {
                     let requestData = null;
                     try {

@@ -1175,3 +1175,110 @@
     padding-left: 0;
     border-left: 0;
 }
+
+/* Floor favorites controls */
+.parallel-story-floor-actions,.parallel-story-floor-tools,.parallel-story-favorite-actions{display:flex;align-items:center;gap:6px}
+.parallel-story-floor-actions{justify-content:flex-end;padding:0 0 8px}
+.parallel-story-floor-actions button,.parallel-story-floor-tools button,.parallel-story-favorite-actions button{border:1px solid var(--SmartThemeBorderColor,rgba(100,100,100,.22));border-radius:6px;padding:5px 8px;background:transparent;color:inherit;font-size:11px;cursor:pointer}
+.parallel-story-floor-row{display:flex;align-items:stretch;gap:6px;border-bottom:1px solid var(--SmartThemeBorderColor,rgba(90,95,100,.12))}
+.parallel-story-floor-main{display:flex;align-items:center;gap:10px;flex:1;min-width:0;padding:10px 4px;border:0;background:transparent;color:inherit;text-align:left;cursor:pointer}
+.parallel-story-floor-tools{flex:0 0 auto;justify-content:flex-end}
+.parallel-story-floor-swipe{max-width:86px;min-width:64px;border:1px solid var(--SmartThemeBorderColor,rgba(100,100,100,.2));border-radius:5px;padding:4px;background:transparent;color:inherit;font-size:10px}
+.parallel-story-floor-tool.is-favorite{color:#c18b25}
+.parallel-story-favorite-row{padding:11px 3px;border-bottom:1px solid var(--SmartThemeBorderColor,rgba(100,100,100,.16))}
+.parallel-story-favorite-meta{font-size:11px;color:var(--SmartThemeQuoteColor,#888);margin-bottom:6px}
+.parallel-story-favorite-preview{font-size:12px;line-height:1.6;overflow-wrap:anywhere;margin-bottom:8px}
+.parallel-story-favorite-actions{justify-content:flex-end}
+/* One character-card landing page for the complete favorites collection. */
+.parallel-story-favorite-character-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 0;
+}
+.parallel-story-favorite-character {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    min-height: 66px;
+    padding: 9px 12px;
+    border: 1px solid #dedede;
+    border-radius: 3px;
+    color: #171717;
+    background: #fff;
+    text-align: left;
+    cursor: pointer;
+}
+.parallel-story-favorite-character:hover { background: #f6f6f6; }
+.parallel-story-favorite-character img {
+    flex: 0 0 44px;
+    width: 44px;
+    height: 44px;
+    object-fit: cover;
+    border-radius: 2px;
+    background: #eee;
+}
+.parallel-story-favorite-character > span {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+    gap: 4px;
+}
+.parallel-story-favorite-character strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.parallel-story-favorite-character small { color: #777; font-size: 11px; }
+.parallel-story-favorite-character > b { color: #777; font-size: 20px; font-weight: 400; }
+
+/* Message-toolbar dropdown for branch and favorite actions. */
+.parallel-story-floor-branch-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    z-index: 2147483647;
+}
+.parallel-story-floor-branch-wrap:focus-within,
+.parallel-story-floor-branch-wrap:has(.parallel-story-message-action-menu.is-open) {
+    z-index: 2147483647;
+}
+.parallel-story-floor-branch-wrap .parallel-story-floor-branch { cursor: pointer; }
+.parallel-story-message-action-menu {
+    position: fixed;
+    z-index: 2147483647;
+    display: none;
+    flex-direction: column;
+    min-width: 132px;
+    padding: 4px;
+    border: 1px solid rgba(120, 120, 120, .35);
+    border-radius: 4px;
+    background: var(--SmartThemeBlurTintColor, #fff);
+    color: var(--SmartThemeBodyColor, #222);
+    box-shadow: 0 5px 18px rgba(0, 0, 0, .22);
+}
+.parallel-story-message-action-menu.is-open { display: flex; }
+.parallel-story-message-action-menu button {
+    width: 100%;
+    padding: 8px 10px;
+    border: 0;
+    border-radius: 2px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 12px;
+    text-align: left;
+    white-space: nowrap;
+    cursor: pointer;
+}
+.parallel-story-message-action-menu button:hover { background: rgba(128, 128, 128, .14); }
+
+
+.parallel-story-header-actions {
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 4px;
+}
+.parallel-story-header-actions .parallel-story-icon-button {
+    min-width: 32px;
+    min-height: 32px;
+}
